@@ -70,6 +70,9 @@ _LOGGER = logging.getLogger(__name__)
 _READY_TIMEOUT = 5.0
 #: How long to wait for the appliance to accept our registration.
 _REGISTER_TIMEOUT = 10.0
+#: How long to wait for a proxy to encrypt the link. Matches the proxy client's
+#: own pairing timeout, so whichever gives up first says the same thing.
+_ENCRYPT_TIMEOUT = 30.0
 #: Reconnect backoff bounds, seconds.
 _BACKOFF_START = 5.0
 _BACKOFF_MAX = 120.0
@@ -106,6 +109,17 @@ _APPLIANCE_TOPICS = frozenset(
         TOPIC_AMBIENT_LIGHT,
     }
 )
+
+
+def _is_proxy_client(client: object) -> bool:
+    """Whether this link runs through an ESPHome proxy rather than BlueZ.
+
+    Asked of the backend Home Assistant actually chose, after connecting:
+    which scanner heard the appliance does not predict it, because the route
+    is scored again on every connect.
+    """
+    backend = getattr(client, "_backend", None) or client
+    return "esphome" in type(backend).__module__
 
 
 class TrumaBleDevice:
@@ -272,6 +286,7 @@ class TrumaBleDevice:
             self._commands.get_nowait()
         self._writer = asyncio.create_task(self._run_writer())
 
+        await self._async_encrypt(client)
         await client.start_notify(CMD_CHAR_UUID, self._on_command)
         await client.start_notify(DATA_READ_CHAR_UUID, self._on_data)
 
@@ -286,6 +301,32 @@ class TrumaBleDevice:
         # own is needed.
         while not self._stopping and client.is_connected:
             await asyncio.sleep(1.0)
+
+    async def _async_encrypt(self, client: BleakClientWithServiceCache) -> None:
+        """Encrypt a link that runs through a proxy, before anything needs it.
+
+        An ESPHome proxy keeps the bond but does not apply it by itself on a
+        reconnect, and the first protected access then fails with GATT error 15,
+        "Insufficient encryption". With a bond stored, pair() only encrypts the
+        link with it; it does not bond again.
+
+        BlueZ does this on its own, and an explicit pair() there can cost the
+        connection, so a local adapter is left alone.
+        """
+        if not _is_proxy_client(client):
+            return
+        try:
+            await asyncio.wait_for(client.pair(), timeout=_ENCRYPT_TIMEOUT)
+        except NotImplementedError:
+            # Firmware older than ESPHome 2024.3 cannot be asked. Carry on: the
+            # subscription below reports the failure if there is one.
+            _LOGGER.debug("%s: proxy cannot encrypt on request", self._name)
+        except TimeoutError as err:
+            raise BleakError(f"{self._name}: encryption was not answered") from err
+        except BleakError as err:
+            raise BleakError(f"{self._name}: encryption refused: {err}") from err
+        else:
+            _LOGGER.debug("%s: link encrypted", self._name)
 
     async def _async_disconnect(self) -> None:
         if self._writer is not None:
